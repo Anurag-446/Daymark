@@ -1,0 +1,178 @@
+diff --git a/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.java b/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.java
+--- a/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.java
++++ b/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/LocalNotificationManager.java
+@@ -10,6 +10,8 @@
+ import android.content.Intent;
+ import android.graphics.Color;
+ import android.media.AudioAttributes;
++import android.media.AudioManager;
++import android.media.RingtoneManager;
+ import android.net.Uri;
+ import android.os.Build;
+ import android.os.Bundle;
+@@ -46,7 +48,13 @@
+     public static final String REMOTE_INPUT_KEY = "LocalNotificationRemoteInput";
+ 
+     public static final String DEFAULT_NOTIFICATION_CHANNEL_ID = "default";
++    static final String DAYMARK_LEGACY_ALARM_CHANNEL_ID = "daymark-alarms-v1";
++    static final String DAYMARK_SYSTEM_ALARM_CHANNEL_ID = "daymark-system-alarms-v2";
+     private static final String DEFAULT_PRESS_ACTION = "tap";
++
++    static boolean isDaymarkAlarmChannel(String channelId) {
++        return DAYMARK_SYSTEM_ALARM_CHANNEL_ID.equals(channelId) || DAYMARK_LEGACY_ALARM_CHANNEL_ID.equals(channelId);
++    }
+ 
+     private Context context;
+     private Activity activity;
+@@ -83,8 +91,6 @@
+         }
+         String menuAction = data.getStringExtra(LocalNotificationManager.ACTION_INTENT_KEY);
+ 
+-        dismissVisibleNotification(notificationId);
+-
+         dataJson.put("actionId", menuAction);
+         JSONObject request = null;
+         try {
+@@ -93,6 +99,10 @@
+                 request = new JSObject(notificationJsonString);
+             }
+         } catch (JSONException e) {}
++        // Daymark removes an ongoing reminder only after its completion is saved.
++        if (request == null || !request.optBoolean("ongoing")) {
++            dismissVisibleNotification(notificationId);
++        }
+         dataJson.put("notification", request);
+         return dataJson;
+     }
+@@ -172,6 +182,10 @@
+             .setOngoing(localNotification.isOngoing())
+             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+             .setGroupSummary(localNotification.isGroupSummary());
++        boolean daymarkAlarm = isDaymarkAlarmChannel(channelId);
++        if (daymarkAlarm) {
++            mBuilder.setCategory(NotificationCompat.CATEGORY_ALARM).setPriority(NotificationCompat.PRIORITY_HIGH);
++        }
+ 
+         if (localNotification.getLargeBody() != null) {
+             // support multiline text
+@@ -192,15 +206,25 @@
+             mBuilder.setStyle(inboxStyle);
+         }
+ 
+-        String sound = localNotification.getSound(context, getDefaultSound(context));
+-        if (sound != null) {
+-            Uri soundUri = Uri.parse(sound);
+-            // Grant permission to use sound
+-            context.grantUriPermission("com.android.systemui", soundUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+-            mBuilder.setSound(soundUri);
+-            mBuilder.setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS);
++        if (DAYMARK_SYSTEM_ALARM_CHANNEL_ID.equals(channelId)) {
++            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
++                mBuilder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), AudioManager.STREAM_ALARM);
++                mBuilder.setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS);
++            }
+         } else {
+-            mBuilder.setDefaults(Notification.DEFAULT_ALL);
++            String sound = localNotification.getSound(context, getDefaultSound(context));
++            if (sound != null) {
++                Uri soundUri = Uri.parse(sound);
++                context.grantUriPermission("com.android.systemui", soundUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                if (daymarkAlarm) {
++                    mBuilder.setSound(soundUri, AudioManager.STREAM_ALARM);
++                } else {
++                    mBuilder.setSound(soundUri);
++                }
++                mBuilder.setDefaults(Notification.DEFAULT_VIBRATE | Notification.DEFAULT_LIGHTS);
++            } else {
++                mBuilder.setDefaults(Notification.DEFAULT_ALL);
++            }
+         }
+ 
+         String group = localNotification.getGroup();
+@@ -343,6 +367,19 @@
+                 long interval = at.getTime() - new Date().getTime();
+                 alarmManager.setRepeating(AlarmManager.RTC, at.getTime(), interval, pendingIntent);
+             } else {
++                if (isDaymarkAlarmChannel(request.getChannelId()) &&
++                    (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms())) {
++                    Intent showAlarm = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
++                    PendingIntent showIntent = showAlarm == null ? null : PendingIntent.getActivity(
++                        context, request.getId(), showAlarm, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
++                    );
++                    try {
++                        alarmManager.setAlarmClock(new AlarmManager.AlarmClockInfo(at.getTime(), showIntent), pendingIntent);
++                        return;
++                    } catch (SecurityException ignored) {
++                        // Exact alarm permission can change between the check and the request.
++                    }
++                }
+                 setExactIfPossible(alarmManager, schedule, at.getTime(), pendingIntent);
+             }
+             return;
+diff --git a/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/NotificationChannelManager.java b/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/NotificationChannelManager.java
+--- a/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/NotificationChannelManager.java
++++ b/node_modules/@capacitor/local-notifications/android/src/main/java/com/capacitorjs/plugins/localnotifications/NotificationChannelManager.java
+@@ -6,6 +6,7 @@
+ import android.content.Context;
+ import android.graphics.Color;
+ import android.media.AudioAttributes;
++import android.media.RingtoneManager;
+ import android.net.Uri;
+ import androidx.core.app.NotificationCompat;
+ import com.getcapacitor.JSArray;
+@@ -64,6 +65,9 @@
+             channel.put(CHANNEL_LIGHT_COLOR, call.getString(CHANNEL_LIGHT_COLOR, null));
+             createChannel(channel);
+             call.resolve();
++        } else if (LocalNotificationManager.DAYMARK_SYSTEM_ALARM_CHANNEL_ID.equals(call.getString(CHANNEL_ID))) {
++            // Older Android versions apply the sound and priority directly to the notification.
++            call.resolve();
+         } else {
+             call.unavailable();
+         }
+@@ -88,17 +92,36 @@
+                     Logger.error(Logger.tags("NotificationChannel"), "Invalid color provided for light color.", null);
+                 }
+             }
+-            String sound = channel.getString(CHANNEL_SOUND, null);
+-            if (sound != null && !sound.isEmpty()) {
+-                if (sound.contains(".")) {
+-                    sound = sound.substring(0, sound.lastIndexOf('.'));
++            String channelId = notificationChannel.getId();
++            AudioAttributes audioAttributes = new AudioAttributes.Builder()
++                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
++                .setUsage(LocalNotificationManager.isDaymarkAlarmChannel(channelId)
++                    ? AudioAttributes.USAGE_ALARM : AudioAttributes.USAGE_NOTIFICATION)
++                .build();
++            if (LocalNotificationManager.DAYMARK_SYSTEM_ALARM_CHANNEL_ID.equals(channelId)) {
++                // Keep the symbolic URI so Android resolves the current alarm tone at playback.
++                Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
++                NotificationChannel legacy = notificationManager.getNotificationChannel(LocalNotificationManager.DAYMARK_LEGACY_ALARM_CHANNEL_ID);
++                if (legacy != null) {
++                    notificationChannel.setImportance(legacy.getImportance());
++                    notificationChannel.setLockscreenVisibility(legacy.getLockscreenVisibility());
++                    notificationChannel.setVibrationPattern(legacy.getVibrationPattern());
++                    notificationChannel.enableVibration(legacy.shouldVibrate());
++                    notificationChannel.enableLights(legacy.shouldShowLights());
++                    notificationChannel.setLightColor(legacy.getLightColor());
++                    // Carry over an explicitly silent channel when adding the new channel.
++                    if (legacy.getSound() == null) soundUri = null;
+                 }
+-                AudioAttributes audioAttributes = new AudioAttributes.Builder()
+-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+-                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+-                    .build();
+-                Uri soundUri = Uri.parse(ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + context.getPackageName() + "/raw/" + sound);
+                 notificationChannel.setSound(soundUri, audioAttributes);
++            } else {
++                String sound = channel.getString(CHANNEL_SOUND, null);
++                if (sound != null && !sound.isEmpty()) {
++                    if (sound.contains(".")) {
++                        sound = sound.substring(0, sound.lastIndexOf('.'));
++                    }
++                    Uri soundUri = Uri.parse(ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + context.getPackageName() + "/raw/" + sound);
++                    notificationChannel.setSound(soundUri, audioAttributes);
++                }
+             }
+             notificationManager.createNotificationChannel(notificationChannel);
+         }

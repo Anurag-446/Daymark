@@ -1,0 +1,16 @@
+{
+  "appId": "app.daymark.reminders",
+  "appName": "Daymark",
+  "webDir": "dist",
+  "android": {
+    "adjustMarginsForEdgeToEdge": "auto",
+    "webContentsDebuggingEnabled": false
+  },
+  "plugins": {
+    "LocalNotifications": {
+      "smallIcon": "ic_stat_daymark",
+      "iconColor": "#216353"
+    }
+  },
+  "loggingBehavior": "none"
+}
